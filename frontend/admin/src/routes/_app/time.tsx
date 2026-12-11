@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react"
+import { Fragment, useEffect, useState } from "react"
 import { useSuspenseQuery } from "@tanstack/react-query"
 import { createFileRoute, useNavigate } from "@tanstack/react-router"
-import { ClockIcon, PencilIcon, PlusIcon } from "lucide-react"
+import { ChevronDownIcon, ClockIcon, PencilIcon, PlusIcon } from "lucide-react"
 import { useTranslation } from "react-i18next"
 
 import { Badge } from "@business-tool/ui/components/badge"
@@ -40,7 +40,7 @@ import { ShiftDialog, type ShiftDialogTarget } from "@/components/shift-dialog"
 import { requireCapability } from "@/lib/access"
 import { type Member, fullName, isActive } from "@/lib/members"
 import { membersQuery, shiftsQuery, timeTrackingSettingsQuery } from "@/lib/queries"
-import { type ShiftsSearch, periodOf, validateShiftsSearch } from "@/lib/shifts"
+import { type ShiftDay, type ShiftsSearch, periodOf, shiftDays, validateShiftsSearch } from "@/lib/shifts"
 
 const EVERYONE = "everyone"
 
@@ -269,6 +269,17 @@ function ShiftsCard({
   const format = useDateTimeFormat()
   const { t } = useTranslation("admin")
   const now = useMinuteClock()
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  const days = shiftDays(shifts)
+
+  function toggle(key: string) {
+    setExpanded((current) => {
+      const next = new Set(current)
+      if (next.has(key)) next.delete(key)
+      else next.add(key)
+      return next
+    })
+  }
 
   return (
     <Card className="gap-0 pb-0">
@@ -277,7 +288,7 @@ function ShiftsCard({
         <CardDescription>{t("time.shifts.description")}</CardDescription>
       </CardHeader>
       <CardContent className="px-0">
-        {shifts.length === 0 ? (
+        {days.length === 0 ? (
           <p className="border-t px-6 py-6 text-sm text-muted-foreground">
             {t("time.shifts.none", { context: isWholeMonth(period) ? "month" : undefined, period: format.period(period) })}
           </p>
@@ -289,7 +300,7 @@ function ShiftsCard({
                 <TableHead>{t("time.employee")}</TableHead>
                 <TableHead>{t("time.shifts.clockIn")}</TableHead>
                 <TableHead>{t("time.shifts.clockOut")}</TableHead>
-                <TableHead className="text-right">{t("time.shifts.duration")}</TableHead>
+                <TableHead className="text-right">{t("time.shifts.worked")}</TableHead>
                 <TableHead>{t("time.shifts.note")}</TableHead>
                 <TableHead className="pr-6">
                   <span className="sr-only">{t("common.actions")}</span>
@@ -297,9 +308,32 @@ function ShiftsCard({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {shifts.map((shift) => (
-                <ShiftRow key={shift.id} shift={shift} now={now} nameOf={nameOf} maxShiftHours={maxShiftHours} onEdit={() => onEdit(shift)} />
-              ))}
+              {days.map((day) => {
+                const open = expanded.has(day.key)
+                return (
+                  <Fragment key={day.key}>
+                    <DayRow
+                      day={day}
+                      expanded={open}
+                      now={now}
+                      maxShiftHours={maxShiftHours}
+                      onToggle={() => toggle(day.key)}
+                      onEdit={onEdit}
+                    />
+                    {open &&
+                      day.shifts.map((shift) => (
+                        <ShiftRow
+                          key={shift.id}
+                          shift={shift}
+                          now={now}
+                          nameOf={nameOf}
+                          maxShiftHours={maxShiftHours}
+                          onEdit={() => onEdit(shift)}
+                        />
+                      ))}
+                  </Fragment>
+                )
+              })}
             </TableBody>
           </Table>
         )}
@@ -308,6 +342,81 @@ function ShiftsCard({
   )
 }
 
+const OPEN_ROW = "bg-amber-50 hover:bg-amber-100/70 dark:bg-amber-950/40 dark:hover:bg-amber-950/60"
+
+/** One person's day: the first clock-in, the last clock-out and the time worked; expands into its shifts. */
+function DayRow({
+  day,
+  expanded,
+  now,
+  maxShiftHours,
+  onToggle,
+  onEdit,
+}: {
+  day: ShiftDay
+  expanded: boolean
+  now: Date
+  maxShiftHours: number
+  onToggle: () => void
+  onEdit: (shift: Shift) => void
+}) {
+  const format = useDateTimeFormat()
+  const { t } = useTranslation("admin")
+  const { openShift } = day
+  const name = `${day.firstName} ${day.lastName}`
+  const date = format.businessDate(day.date, { weekday: "short", day: "numeric", month: "short" })
+  const worked = day.workedMinutes + (openShift === null ? 0 : minutesBetween(openShift.startedAt, now))
+  const tooLong = day.shifts.some((shift) => isLongerThanMax(shift, maxShiftHours, now))
+  const notes = day.shifts.flatMap((shift) => (shift.note === null ? [] : [shift.note])).join(" · ")
+
+  return (
+    <TableRow
+      data-state={openShift === null ? undefined : "open"}
+      className={openShift === null ? undefined : OPEN_ROW}
+    >
+      <TableCell className="pl-6 tabular-nums">
+        <button
+          type="button"
+          className="flex items-center gap-1.5 text-left hover:underline"
+          aria-expanded={expanded}
+          aria-label={t("time.shifts.toggle", { name, date: format.businessDate(day.date) })}
+          onClick={onToggle}
+        >
+          <ChevronDownIcon className={`size-4 shrink-0 transition-transform ${expanded ? "" : "-rotate-90"}`} />
+          {date}
+        </button>
+      </TableCell>
+      <TableCell>
+        <div className="font-medium">{name}</div>
+        <div className="text-xs text-muted-foreground">{t("time.shifts.count", { count: day.shifts.length })}</div>
+      </TableCell>
+      <TableCell className="tabular-nums">{format.time(day.startedAt)}</TableCell>
+      <TableCell className="tabular-nums">
+        {day.endedAt === null ? (
+          <Badge className="bg-amber-500 text-white dark:bg-amber-600">{t("time.shifts.open")}</Badge>
+        ) : (
+          <EndTime date={day.date} endedAt={day.endedAt} />
+        )}
+      </TableCell>
+      <TableCell className="text-right font-medium tabular-nums">
+        {openShift === null ? (
+          formatDuration(worked)
+        ) : (
+          <span className="font-normal text-muted-foreground">{t("time.shifts.soFar", { duration: formatDuration(worked) })}</span>
+        )}
+        {tooLong && <LongerThanMax maxShiftHours={maxShiftHours} />}
+      </TableCell>
+      <TableCell className="max-w-56 truncate text-muted-foreground" title={notes || undefined}>
+        {notes}
+      </TableCell>
+      <TableCell className="pr-6 text-right">
+        {openShift !== null && !expanded && <EndShiftButton onClick={() => onEdit(openShift)} />}
+      </TableCell>
+    </TableRow>
+  )
+}
+
+/** A single shift under its expanded day, with who entered or corrected it and its actions. */
 function ShiftRow({
   shift,
   now,
@@ -324,20 +433,11 @@ function ShiftRow({
   const format = useDateTimeFormat()
   const { t } = useTranslation("admin")
   const open = isOpen(shift)
-  const tooLong = isLongerThanMax(shift, maxShiftHours, now)
 
   return (
-    <TableRow
-      data-state={open ? "open" : undefined}
-      className={open ? "bg-amber-50 hover:bg-amber-100/70 dark:bg-amber-950/40 dark:hover:bg-amber-950/60" : undefined}
-    >
-      <TableCell className="pl-6 tabular-nums">
-        {format.businessDate(shift.date, { weekday: "short", day: "numeric", month: "short" })}
-      </TableCell>
+    <TableRow data-state={open ? "open" : undefined} className={open ? OPEN_ROW : "bg-muted/30"}>
+      <TableCell className="pl-6" />
       <TableCell>
-        <div className="font-medium">
-          {shift.firstName} {shift.lastName}
-        </div>
         <ChangedBy shift={shift} nameOf={nameOf} />
       </TableCell>
       <TableCell className="tabular-nums">{format.time(shift.startedAt)}</TableCell>
@@ -354,23 +454,14 @@ function ShiftRow({
         ) : (
           formatDuration(shift.durationMinutes)
         )}
-        {tooLong && (
-          <div>
-            <Badge variant="destructive" title={t("time.shifts.longerThanMaxHint")}>
-              {t("time.shifts.longerThanMax", { count: maxShiftHours })}
-            </Badge>
-          </div>
-        )}
+        {isLongerThanMax(shift, maxShiftHours, now) && <LongerThanMax maxShiftHours={maxShiftHours} />}
       </TableCell>
       <TableCell className="max-w-56 truncate text-muted-foreground" title={shift.note ?? undefined}>
         {shift.note}
       </TableCell>
       <TableCell className="pr-6 text-right">
         {open ? (
-          <Button variant="outline" size="sm" onClick={onEdit}>
-            <ClockIcon />
-            {t("time.shifts.endShift")}
-          </Button>
+          <EndShiftButton onClick={onEdit} />
         ) : (
           <Button
             variant="ghost"
@@ -383,6 +474,27 @@ function ShiftRow({
         )}
       </TableCell>
     </TableRow>
+  )
+}
+
+function EndShiftButton({ onClick }: { onClick: () => void }) {
+  const { t } = useTranslation("admin")
+  return (
+    <Button variant="outline" size="sm" onClick={onClick}>
+      <ClockIcon />
+      {t("time.shifts.endShift")}
+    </Button>
+  )
+}
+
+function LongerThanMax({ maxShiftHours }: { maxShiftHours: number }) {
+  const { t } = useTranslation("admin")
+  return (
+    <div>
+      <Badge variant="destructive" title={t("time.shifts.longerThanMaxHint")}>
+        {t("time.shifts.longerThanMax", { count: maxShiftHours })}
+      </Badge>
+    </div>
   )
 }
 
